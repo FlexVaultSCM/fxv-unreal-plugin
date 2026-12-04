@@ -1,0 +1,11 @@
+# Keeps SHA-pinned GitHub Actions current (FXV-368). Dependabot opens one grouped PR
+# per month that bumps each pinned SHA and its "# vX.Y.Z" comment together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
