@@ -488,8 +488,10 @@ void FFlexVaultSourceControlProvider::Tick()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FFlexVaultSourceControlProvider::Tick);
 
-	// Defer execution of SCM command to the next game thread tick to accumulate and batch requests
-	if (bStatusUpdateDelayed && PendingStatusUpdates.Num() > 0)
+	// Defer execution of SCM command to the next game thread tick to accumulate and batch requests.
+	// While disconnected the batch is kept, since status would fail the same way Connect did; it runs
+	// after the next successful Connect.
+	if (bStatusUpdateDelayed && PendingStatusUpdates.Num() > 0 && bServerAvailable)
 	{
 		bStatusUpdateDelayed = false;
 		TArray<FString> FilesToUpdate = PendingStatusUpdates.Array();

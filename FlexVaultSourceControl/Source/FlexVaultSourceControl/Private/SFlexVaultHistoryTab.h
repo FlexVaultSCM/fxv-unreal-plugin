@@ -69,6 +69,15 @@ private:
 	void FetchCommitDetailsAsync(const TSharedPtr<FFlexVaultHistoryCommitItem>& InCommit);
 	void ScanCommitsForCodeChangesAsync();
 	void OnSourceControlStateChanged();
+	void OnSourceControlProviderChanged(ISourceControlProvider& InOldProvider, ISourceControlProvider& InNewProvider);
+
+	/** True when FlexVault is the active source control provider and its last Connect succeeded. The tab runs no
+	 *  fxv commands otherwise, and refreshes everything when this becomes true. */
+	bool IsSourceControlReady() const;
+	/** Refreshes branches and history when the tab becomes ready, and records the new readiness. */
+	void HandleReadinessChange();
+	EVisibility GetNotReadyMessageVisibility() const;
+	FText GetNotReadyMessage() const;
 	void UpdateCommitDisabledStates();
 	bool CanCompileLocally() const;
 
@@ -115,6 +124,12 @@ private:
 
 	// Provider state change listener handle
 	FDelegateHandle SourceControlStateChangedHandle;
+
+	// Active provider change listener handle (ISourceControlModule)
+	FDelegateHandle ProviderChangedHandle;
+
+	// Readiness seen at the last check, used to refresh once when the tab becomes ready
+	bool bWasReady = false;
 };
 
 #endif // SOURCE_CONTROL_WITH_SLATE

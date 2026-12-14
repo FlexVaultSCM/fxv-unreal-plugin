@@ -10,6 +10,8 @@
 #include "FlexVaultSourceControlRevision.h"
 #include "Workers/FlexVaultSourceControlWorkerHelper.h"
 
+#include "ISourceControlModule.h"
+#include "Widgets/SOverlay.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SSplitter.h"
@@ -159,6 +161,9 @@ void SFlexVaultHistoryTab::Construct(const FArguments& InArgs)
 					.BorderImage(FAppStyle::Get().GetBrush("Brushes.Recessed"))
 					.Padding(0.0f)
 					[
+						SNew(SOverlay)
+						+ SOverlay::Slot()
+						[
 						SAssignNew(CommitListView, SListView<TSharedPtr<FFlexVaultHistoryCommitItem>>)
 						
 						.ListItemsSource(&FilteredCommits)
@@ -184,6 +189,19 @@ void SFlexVaultHistoryTab::Construct(const FArguments& InArgs)
 							.DefaultLabel(LOCTEXT("ColDescription", "Description"))
 							.FillWidth(1.0f)
 						)
+						]
+						+ SOverlay::Slot()
+						.HAlign(HAlign_Center)
+						.VAlign(VAlign_Center)
+						.Padding(16.0f)
+						[
+							SNew(STextBlock)
+							.Visibility(this, &SFlexVaultHistoryTab::GetNotReadyMessageVisibility)
+							.Text(this, &SFlexVaultHistoryTab::GetNotReadyMessage)
+							.AutoWrapText(true)
+							.Justification(ETextJustify::Center)
+							.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+						]
 					]
 				]
 
@@ -232,9 +250,83 @@ void SFlexVaultHistoryTab::Construct(const FArguments& InArgs)
 		LastKnownHeadCommit = Provider->GetCurrentHeadCommit();
 	}
 
-	// Initial data fetch
-	RefreshBranchListAsync();
-	RequestRefreshHistory();
+	ProviderChangedHandle = ISourceControlModule::Get().RegisterProviderChanged(
+		FSourceControlProviderChanged::FDelegate::CreateSP(this, &SFlexVaultHistoryTab::OnSourceControlProviderChanged)
+	);
+
+	// Initial data fetch. A tab restored with the editor layout can be created before or after a failed
+	// Connect, or while another provider is active, so only fetch when ready.
+	HandleReadinessChange();
+}
+
+bool SFlexVaultHistoryTab::IsSourceControlReady() const
+{
+	FFlexVaultSourceControlProvider* Provider = GetProvider();
+	if (Provider == nullptr)
+	{
+		return false;
+	}
+
+	ISourceControlModule& SourceControlModule = ISourceControlModule::Get();
+	return SourceControlModule.IsEnabled()
+		&& &SourceControlModule.GetProvider() == static_cast<ISourceControlProvider*>(Provider)
+		&& Provider->IsEnabled()
+		&& Provider->IsAvailable();
+}
+
+void SFlexVaultHistoryTab::HandleReadinessChange()
+{
+	const bool bReady = IsSourceControlReady();
+	const bool bBecameReady = bReady && !bWasReady;
+	bWasReady = bReady;
+
+	if (bBecameReady)
+	{
+		if (FFlexVaultSourceControlProvider* Provider = GetProvider())
+		{
+			LastKnownHeadCommit = Provider->GetCurrentHeadCommit();
+		}
+		RefreshBranchListAsync();
+		RequestRefreshHistory();
+	}
+	else if (!bReady)
+	{
+		// Don't leave stale commits under the "not ready" message, or let their context menus run fxv.
+		AllCommits.Reset();
+		FilteredCommits.Reset();
+		CurrentCommitFiles.Reset();
+		CurrentlySelectedCommit.Reset();
+		if (CommitListView.IsValid())
+		{
+			CommitListView->RequestListRefresh();
+		}
+		if (FileListView.IsValid())
+		{
+			FileListView->RequestListRefresh();
+		}
+	}
+}
+
+void SFlexVaultHistoryTab::OnSourceControlProviderChanged(ISourceControlProvider& InOldProvider, ISourceControlProvider& InNewProvider)
+{
+	HandleReadinessChange();
+}
+
+EVisibility SFlexVaultHistoryTab::GetNotReadyMessageVisibility() const
+{
+	return IsSourceControlReady() ? EVisibility::Collapsed : EVisibility::HitTestInvisible;
+}
+
+FText SFlexVaultHistoryTab::GetNotReadyMessage() const
+{
+	FFlexVaultSourceControlProvider* Provider = GetProvider();
+	ISourceControlModule& SourceControlModule = ISourceControlModule::Get();
+	if (Provider == nullptr || !SourceControlModule.IsEnabled()
+		|| &SourceControlModule.GetProvider() != static_cast<ISourceControlProvider*>(Provider))
+	{
+		return LOCTEXT("HistoryNotActiveProvider", "FlexVault is not the active source control provider.");
+	}
+	return Provider->GetStatusText();
 }
 
 SFlexVaultHistoryTab::~SFlexVaultHistoryTab()
@@ -244,6 +336,12 @@ SFlexVaultHistoryTab::~SFlexVaultHistoryTab()
 	{
 		Provider->UnregisterSourceControlStateChanged_Handle(SourceControlStateChangedHandle);
 		SourceControlStateChangedHandle.Reset();
+	}
+
+	if (ProviderChangedHandle.IsValid() && FModuleManager::Get().IsModuleLoaded(TEXT("SourceControl")))
+	{
+		ISourceControlModule::Get().UnregisterProviderChanged(ProviderChangedHandle);
+		ProviderChangedHandle.Reset();
 	}
 
 	if (HistoryTabCancelToken.IsValid())
@@ -276,7 +374,7 @@ FString SFlexVaultHistoryTab::GetWorkspacePath() const
 
 void SFlexVaultHistoryTab::RequestRefreshHistory()
 {
-	if (bIsLoadingHistory)
+	if (bIsLoadingHistory || !IsSourceControlReady())
 	{
 		return;
 	}
@@ -303,6 +401,13 @@ void SFlexVaultHistoryTab::OnSourceControlStateChanged()
 		return;
 	}
 
+	// Availability flips (e.g. Connect succeeding after an upgrade or sign-in) arrive here too.
+	if (!bWasReady || !IsSourceControlReady())
+	{
+		HandleReadinessChange();
+		return;
+	}
+
 	const FString NewHead = Provider->GetCurrentHeadCommit();
 	if (!NewHead.IsEmpty() && NewHead != LastKnownHeadCommit)
 	{
@@ -317,6 +422,11 @@ void SFlexVaultHistoryTab::OnSourceControlStateChanged()
 
 void SFlexVaultHistoryTab::RefreshBranchListAsync()
 {
+	if (!IsSourceControlReady())
+	{
+		return;
+	}
+
 	const FString BinaryPath = GetEffectiveBinaryPath();
 	const FString WorkspacePath = GetWorkspacePath();
 
