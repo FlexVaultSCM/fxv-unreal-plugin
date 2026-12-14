@@ -557,6 +557,8 @@ bool ParseFlexVaultFetch(
 
 /**
  * Runs 'fxv fetch [--repair] --format json' to pull remote metadata.
+ * On failure, OutReturnCode and OutBrokerError (when given) receive the CLI exit code and any
+ * structured broker error, so callers can tell sign-in and upgrade errors from network errors.
  */
 bool RunFlexVaultFetch(
 	const FString& InBinaryPath,
@@ -566,7 +568,9 @@ bool RunFlexVaultFetch(
 	bool bRepair = false,
 	const FFlexVaultSourceControlCommand* InCancelCommand = nullptr,
 	double InTimeoutSeconds = 60.0,
-	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> InCancelToken = nullptr
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> InCancelToken = nullptr,
+	int32* OutReturnCode = nullptr,
+	TOptional<FFlexVaultBrokerError>* OutBrokerError = nullptr
 );
 
 /**

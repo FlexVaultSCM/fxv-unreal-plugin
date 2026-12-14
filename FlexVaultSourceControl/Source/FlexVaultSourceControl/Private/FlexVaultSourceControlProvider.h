@@ -93,7 +93,8 @@ public:
 	const FFlexVaultRemoteInfo& GetRemoteInfo() const { return RemoteInfo; }
 	void SetRemoteInfo(const FFlexVaultRemoteInfo& InRemoteInfo) { RemoteInfo = InRemoteInfo; }
 	const FFlexVaultAuthInfo& GetAuthInfo() const { return AuthInfo; }
-	void SetAuthInfo(const FFlexVaultAuthInfo& InAuthInfo) { AuthInfo = InAuthInfo; }
+	/** Updates the cached broker auth state and prompts for sign-in once when a broker session is reported missing or expired. */
+	void SetAuthInfo(const FFlexVaultAuthInfo& InAuthInfo);
 	void ApplyBrokerLoginSuccess(const FString& InUsername, const FString& InEmail);
 	bool IsBrokerWorkspace() const { return RemoteInfo.IsBroker(); }
 
@@ -135,6 +136,11 @@ public:
 	/** Clears any recorded remote reachability error after a successful remote operation. */
 	void ClearRemoteUnreachableError();
 
+	/** Handles a failed fxv run that has no command object (e.g. the periodic fetch). When the failure is a
+	 *  broker sign-in (exit 95) or client upgrade (exit 94) error, shows the matching notification and returns
+	 *  true, so the caller doesn't report it as a network problem. Game thread only. */
+	bool HandleBackgroundBrokerFailure(int32 InExitCode, const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName);
+
 private:
 	virtual TUniquePtr<ISourceControlProvider> Create(const FStringView& OwnerName, const FSourceControlInitSettings& InInitialSettings) const override;
 
@@ -143,6 +149,8 @@ private:
 	ECommandResult::Type IssueCommand(TUniquePtr<FFlexVaultSourceControlCommand> InCommand, const bool bSynchronous);
 	void OnConnectOperationComplete(bool bSuccess);
 	void HandleCommandNotifications(const FFlexVaultSourceControlCommand& InCommand);
+	void NotifyClientUpgradeRequired(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName);
+	void NotifyBrokerSignInRequired(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName, const FString& InBinaryPath, const FString& InWorkspacePath, bool bOpenMessageLog);
 	bool EnsureUserLoggedInBeforeCheckIn();
 
 private:
@@ -192,6 +200,10 @@ private:
 	TSet<FString> PendingStatusUpdates;
 	bool bStatusUpdateDelayed;
 	TOptional<bool> bHasChangesToSync;
+
+	/** Set once a sign-in prompt has been shown for a problem found in the background (status or periodic fetch),
+	 *  so those checks don't repeat it every cycle. Cleared when the user signs in. */
+	bool bBackgroundSignInPrompted = false;
 
 #if SOURCE_CONTROL_WITH_SLATE
 	/** Active broker auth-required notification, used to prevent duplicate toasts */

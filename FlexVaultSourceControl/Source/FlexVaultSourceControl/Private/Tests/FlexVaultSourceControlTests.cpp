@@ -2143,6 +2143,58 @@ bool FFlexVaultBrokerAuthParsingTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ── Periodic fetch reports broker errors (stub fxv, Windows only) ─────────────
+#if PLATFORM_WINDOWS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlexVaultFetchBrokerErrorTest, "FlexVault.SourceControl.FetchBrokerError", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFlexVaultFetchBrokerErrorTest::RunTest(const FString& Parameters)
+{
+	const FString StubDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::AutomationTransientDir(), TEXT("FlexVaultFetchBrokerError")));
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	PlatformFile.CreateDirectoryTree(*StubDir);
+
+	struct FCase
+	{
+		const TCHAR* Name;
+		int32 ExitCode;
+		const TCHAR* Reason;
+	};
+	const FCase Cases[] = {
+		{ TEXT("upgrade"), 94, TEXT("client_upgrade_required") },
+		{ TEXT("auth"), 95, TEXT("token_expired") },
+	};
+
+	// RunFlexVaultCommand logs an execution report for every failed run.
+	AddExpectedErrorPlain(TEXT("FlexVault SCM CLI Command Execution Report"), EAutomationExpectedErrorFlags::Contains, UE_ARRAY_COUNT(Cases));
+
+	for (const FCase& Case : Cases)
+	{
+		const FString StubPath = FPaths::Combine(StubDir, FString::Printf(TEXT("fxv-%s.cmd"), Case.Name));
+		const FString Envelope = FString::Printf(
+			TEXT("{ \"message\": { \"kind\": \"error\", \"version\": \"1.1\", \"payload\": { \"message\": \"stub %s\", \"exit_code\": %d, \"error_data\": { \"kind\": \"broker-error\", \"version\": \"1.0\", \"payload\": { \"reason\": \"%s\", \"broker\": \"https://broker.example.test/\" } } } } }"),
+			Case.Name, Case.ExitCode, Case.Reason);
+		const FString Script = FString::Printf(TEXT("@echo off\r\necho %s\r\nexit /b %d\r\n"), *Envelope, Case.ExitCode);
+		TestTrue(FString::Printf(TEXT("[%s] stub written"), Case.Name), FFileHelper::SaveStringToFile(Script, *StubPath));
+
+		FFlexVaultFetchResult FetchResult;
+		FSourceControlResultInfo ResultInfo;
+		int32 ExitCode = 0;
+		TOptional<FFlexVaultBrokerError> BrokerError;
+		const bool bOk = RunFlexVaultFetch(StubPath, StubDir, FetchResult, ResultInfo, false, nullptr, 30.0, nullptr, &ExitCode, &BrokerError);
+
+		TestFalse(FString::Printf(TEXT("[%s] fetch fails"), Case.Name), bOk);
+		TestEqual(FString::Printf(TEXT("[%s] exit code"), Case.Name), ExitCode, Case.ExitCode);
+		if (TestTrue(FString::Printf(TEXT("[%s] broker error parsed"), Case.Name), BrokerError.IsSet()))
+		{
+			TestEqual(FString::Printf(TEXT("[%s] reason"), Case.Name), BrokerError->Reason, FString(Case.Reason));
+		}
+	}
+
+	PlatformFile.DeleteDirectoryRecursively(*StubDir);
+	return true;
+}
+#endif
+
 // ── Live CLI Broker Auth Integration Test (opt-in via env vars) ───────────────
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlexVaultBrokerAuthLiveCliTest, "FlexVault.SourceControl.BrokerAuthLiveCli", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

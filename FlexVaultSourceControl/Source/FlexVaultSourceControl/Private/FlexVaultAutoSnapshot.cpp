@@ -364,7 +364,9 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 	{
 		FFlexVaultFetchResult FetchResult;
 		FSourceControlResultInfo ResultInfo;
-		bool bSuccess = RunFlexVaultFetch(BinaryPath, WorkspacePath, FetchResult, ResultInfo, false, nullptr, TimeoutSeconds, CancelToken);
+		int32 ExitCode = 0;
+		TOptional<FFlexVaultBrokerError> BrokerError;
+		bool bSuccess = RunFlexVaultFetch(BinaryPath, WorkspacePath, FetchResult, ResultInfo, false, nullptr, TimeoutSeconds, CancelToken, &ExitCode, &BrokerError);
 
 		if (DoneToken.IsValid())
 		{
@@ -376,7 +378,7 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 			return;
 		}
 
-		AsyncTask(ENamedThreads::GameThread, [bSuccess, FetchResult, ResultInfo]()
+		AsyncTask(ENamedThreads::GameThread, [bSuccess, FetchResult, ResultInfo, ExitCode, BrokerError]()
 		{
 			bFetchInFlight = false;
 			if (bSuccess)
@@ -406,7 +408,13 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 						DetailError = Err;
 					}
 				}
-				if (Provider && !DetailError.IsEmpty())
+				// The broker answered but refused the request: sign-in and upgrade errors get their own
+				// notifications, and the remote is not unreachable.
+				if (Provider && Provider->HandleBackgroundBrokerFailure(ExitCode, BrokerError, FName(TEXT("Fetch"))))
+				{
+					Provider->ClearRemoteUnreachableError();
+				}
+				else if (Provider && !DetailError.IsEmpty())
 				{
 					Provider->SetRemoteUnreachableError(DetailError);
 				}
