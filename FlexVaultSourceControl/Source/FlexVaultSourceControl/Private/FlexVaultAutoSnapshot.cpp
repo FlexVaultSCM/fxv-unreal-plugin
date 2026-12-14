@@ -386,6 +386,7 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 				if (Provider)
 				{
 					Provider->ClearRemoteUnreachableError();
+					Provider->HandleBackgroundBrokerSuccess();
 				}
 				if (FetchResult.BytesDownloaded > 0 || FetchResult.RepairedFiles.Num() > 0)
 				{
@@ -408,11 +409,14 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 						DetailError = Err;
 					}
 				}
-				// The broker answered but refused the request: sign-in and upgrade errors get their own
-				// notifications, and the remote is not unreachable.
+				// Sign-in and upgrade errors get their own notifications instead of the unreachable warning.
+				// Only an actual broker response proves the remote is reachable again.
 				if (Provider && Provider->HandleBackgroundBrokerFailure(ExitCode, BrokerError, FName(TEXT("Fetch"))))
 				{
-					Provider->ClearRemoteUnreachableError();
+					if (DidFlexVaultBrokerRespond(ExitCode, BrokerError))
+					{
+						Provider->ClearRemoteUnreachableError();
+					}
 				}
 				else if (Provider && !DetailError.IsEmpty())
 				{

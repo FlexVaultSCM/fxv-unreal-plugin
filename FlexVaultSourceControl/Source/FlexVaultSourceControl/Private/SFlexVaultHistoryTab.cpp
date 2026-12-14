@@ -267,9 +267,9 @@ bool SFlexVaultHistoryTab::IsSourceControlReady() const
 		return false;
 	}
 
-	ISourceControlModule& SourceControlModule = ISourceControlModule::Get();
-	return SourceControlModule.IsEnabled()
-		&& &SourceControlModule.GetProvider() == static_cast<ISourceControlProvider*>(Provider)
+	// Not ISourceControlModule::IsEnabled(): it is false while the login dialog is open, which is when a
+	// reconnect completes, and closing the dialog fires no event to re-check.
+	return &ISourceControlModule::Get().GetProvider() == static_cast<ISourceControlProvider*>(Provider)
 		&& Provider->IsEnabled()
 		&& Provider->IsAvailable();
 }
@@ -278,6 +278,10 @@ void SFlexVaultHistoryTab::HandleReadinessChange()
 {
 	const bool bReady = IsSourceControlReady();
 	const bool bBecameReady = bReady && !bWasReady;
+	if (bReady != bWasReady)
+	{
+		ReadinessGeneration->IncrementExchange();
+	}
 	bWasReady = bReady;
 
 	if (bBecameReady)
@@ -320,9 +324,7 @@ EVisibility SFlexVaultHistoryTab::GetNotReadyMessageVisibility() const
 FText SFlexVaultHistoryTab::GetNotReadyMessage() const
 {
 	FFlexVaultSourceControlProvider* Provider = GetProvider();
-	ISourceControlModule& SourceControlModule = ISourceControlModule::Get();
-	if (Provider == nullptr || !SourceControlModule.IsEnabled()
-		|| &SourceControlModule.GetProvider() != static_cast<ISourceControlProvider*>(Provider))
+	if (Provider == nullptr || &ISourceControlModule::Get().GetProvider() != static_cast<ISourceControlProvider*>(Provider))
 	{
 		return LOCTEXT("HistoryNotActiveProvider", "FlexVault is not the active source control provider.");
 	}
@@ -431,17 +433,18 @@ void SFlexVaultHistoryTab::RefreshBranchListAsync()
 	const FString WorkspacePath = GetWorkspacePath();
 
 	TWeakPtr<SFlexVaultHistoryTab> WeakSelf = SharedThis(this);
+	const uint32 Generation = ReadinessGeneration->Load();
 
-	Async(EAsyncExecution::ThreadPool, [WeakSelf, BinaryPath, WorkspacePath]()
+	Async(EAsyncExecution::ThreadPool, [WeakSelf, BinaryPath, WorkspacePath, Generation]()
 	{
 		TArray<FFlexVaultBranchInfo> Branches;
 		FSourceControlResultInfo ResultInfo;
 		bool bOk = QueryFlexVaultBranchList(BinaryPath, WorkspacePath, false, Branches, ResultInfo);
 
-		Async(EAsyncExecution::TaskGraphMainThread, [WeakSelf, bOk, Branches]()
+		Async(EAsyncExecution::TaskGraphMainThread, [WeakSelf, bOk, Branches, Generation]()
 		{
 			TSharedPtr<SFlexVaultHistoryTab> Pin = WeakSelf.Pin();
-			if (!Pin.IsValid())
+			if (!Pin.IsValid() || Pin->ReadinessGeneration->Load() != Generation)
 			{
 				return;
 			}
@@ -507,8 +510,9 @@ void SFlexVaultHistoryTab::FetchHistoryAsync(const FString& InBranchFilter)
 
 	TWeakPtr<SFlexVaultHistoryTab> WeakSelf = SharedThis(this);
 	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> LocalCancelToken = HistoryTabCancelToken;
+	const uint32 Generation = ReadinessGeneration->Load();
 
-	Async(EAsyncExecution::ThreadPool, [WeakSelf, BinaryPath, WorkspacePath, InBranchFilter, LocalCancelToken, TimeoutSeconds, CommitLimit]()
+	Async(EAsyncExecution::ThreadPool, [WeakSelf, BinaryPath, WorkspacePath, InBranchFilter, LocalCancelToken, TimeoutSeconds, CommitLimit, Generation]()
 	{
 		if (LocalCancelToken.IsValid() && LocalCancelToken->Load())
 		{
@@ -547,7 +551,7 @@ void SFlexVaultHistoryTab::FetchHistoryAsync(const FString& InBranchFilter)
 			ParseFlexVaultHistory(OutputLines, ParsedCommits, ResultInfo);
 		}
 
-		Async(EAsyncExecution::TaskGraphMainThread, [WeakSelf, bOk, ParsedCommits, LocalCancelToken]()
+		Async(EAsyncExecution::TaskGraphMainThread, [WeakSelf, bOk, ParsedCommits, LocalCancelToken, Generation]()
 		{
 			if (LocalCancelToken.IsValid() && LocalCancelToken->Load())
 			{
@@ -561,6 +565,15 @@ void SFlexVaultHistoryTab::FetchHistoryAsync(const FString& InBranchFilter)
 			}
 
 			Pin->bIsLoadingHistory = false;
+
+			// Readiness changed while loading: drop the result. If ready again, the refresh requested at that
+			// point was skipped because this load was running, so run it now.
+			if (Pin->ReadinessGeneration->Load() != Generation)
+			{
+				Pin->RequestRefreshHistory();
+				return;
+			}
+
 			Pin->AllCommits.Empty();
 
 			if (bOk)
@@ -640,14 +653,16 @@ void SFlexVaultHistoryTab::ScanCommitsForCodeChangesAsync()
 	TWeakPtr<SFlexVaultHistoryTab> WeakSelf = SharedThis(this);
 	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> LocalCancelToken = HistoryTabCancelToken;
 	const uint32 CurrentGeneration = ++CodeScanGeneration;
+	TSharedRef<TAtomic<uint32>, ESPMode::ThreadSafe> ReadinessGenerationRef = ReadinessGeneration;
+	const uint32 StartReadinessGeneration = ReadinessGeneration->Load();
 
-	Async(EAsyncExecution::ThreadPool, [WeakSelf, BinaryPath, WorkspacePath, ChangeIdsToCheck, LocalCancelToken, CurrentGeneration]()
+	Async(EAsyncExecution::ThreadPool, [WeakSelf, BinaryPath, WorkspacePath, ChangeIdsToCheck, LocalCancelToken, CurrentGeneration, ReadinessGenerationRef, StartReadinessGeneration]()
 	{
 		TMap<FString, bool> NewResults;
 
 		for (const FString& ChangeId : ChangeIdsToCheck)
 		{
-			if (LocalCancelToken.IsValid() && LocalCancelToken->Load())
+			if ((LocalCancelToken.IsValid() && LocalCancelToken->Load()) || ReadinessGenerationRef->Load() != StartReadinessGeneration)
 			{
 				return;
 			}

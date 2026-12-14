@@ -39,7 +39,8 @@ public class FlexVaultSourceControl : ModuleRules
 				new string[] {
 					"InputCore",
 					"Slate",
-					"SlateCore"
+					"SlateCore",
+					"MainFrame"
 				}
 			);
 		}

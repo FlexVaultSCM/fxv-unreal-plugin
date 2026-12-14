@@ -2158,21 +2158,25 @@ bool FFlexVaultFetchBrokerErrorTest::RunTest(const FString& Parameters)
 		const TCHAR* Name;
 		int32 ExitCode;
 		const TCHAR* Reason;
+		const TCHAR* HttpStatusField;
+		bool bBrokerResponded;
 	};
 	const FCase Cases[] = {
-		{ TEXT("upgrade"), 94, TEXT("client_upgrade_required") },
-		{ TEXT("auth"), 95, TEXT("token_expired") },
+		{ TEXT("upgrade"), 94, TEXT("client_upgrade_required"), TEXT(", \"http_status\": 400"), true },
+		{ TEXT("auth"), 95, TEXT("token_expired"), TEXT(", \"http_status\": 401"), true },
+		// fxv exits 95 without contacting the broker when no token is stored.
+		{ TEXT("notoken"), 95, TEXT("not_authenticated"), TEXT(""), false },
 	};
 
 	// RunFlexVaultCommand logs an execution report for every failed run.
-	AddExpectedErrorPlain(TEXT("FlexVault SCM CLI Command Execution Report"), EAutomationExpectedErrorFlags::Contains, UE_ARRAY_COUNT(Cases));
+	AddExpectedErrorPlain(TEXT("FlexVault SCM CLI Command Execution Report"), EAutomationExpectedErrorFlags::Contains, UE_ARRAY_COUNT(Cases) + 1);
 
 	for (const FCase& Case : Cases)
 	{
 		const FString StubPath = FPaths::Combine(StubDir, FString::Printf(TEXT("fxv-%s.cmd"), Case.Name));
 		const FString Envelope = FString::Printf(
-			TEXT("{ \"message\": { \"kind\": \"error\", \"version\": \"1.1\", \"payload\": { \"message\": \"stub %s\", \"exit_code\": %d, \"error_data\": { \"kind\": \"broker-error\", \"version\": \"1.0\", \"payload\": { \"reason\": \"%s\", \"broker\": \"https://broker.example.test/\" } } } } }"),
-			Case.Name, Case.ExitCode, Case.Reason);
+			TEXT("{ \"message\": { \"kind\": \"error\", \"version\": \"1.1\", \"payload\": { \"message\": \"stub %s\", \"exit_code\": %d, \"error_data\": { \"kind\": \"broker-error\", \"version\": \"1.0\", \"payload\": { \"reason\": \"%s\", \"broker\": \"https://broker.example.test/\"%s } } } } }"),
+			Case.Name, Case.ExitCode, Case.Reason, Case.HttpStatusField);
 		const FString Script = FString::Printf(TEXT("@echo off\r\necho %s\r\nexit /b %d\r\n"), *Envelope, Case.ExitCode);
 		TestTrue(FString::Printf(TEXT("[%s] stub written"), Case.Name), FFileHelper::SaveStringToFile(Script, *StubPath));
 
@@ -2188,6 +2192,33 @@ bool FFlexVaultFetchBrokerErrorTest::RunTest(const FString& Parameters)
 		{
 			TestEqual(FString::Printf(TEXT("[%s] reason"), Case.Name), BrokerError->Reason, FString(Case.Reason));
 		}
+		TestEqual(FString::Printf(TEXT("[%s] broker responded"), Case.Name), DidFlexVaultBrokerRespond(ExitCode, BrokerError), Case.bBrokerResponded);
+
+		// Sign-in and upgrade failures are handled as broker problems, not network problems. Automation runs
+		// show no toast.
+		FFlexVaultSourceControlProvider Provider;
+		TestTrue(FString::Printf(TEXT("[%s] handled as broker failure"), Case.Name), Provider.HandleBackgroundBrokerFailure(ExitCode, BrokerError, FName(TEXT("Fetch"))));
+		Provider.HandleBackgroundBrokerSuccess();
+	}
+
+	// A failure without a broker envelope stays a generic (possibly network) failure.
+	{
+		const FString StubPath = FPaths::Combine(StubDir, TEXT("fxv-plain.cmd"));
+		TestTrue(TEXT("[plain] stub written"), FFileHelper::SaveStringToFile(FString(TEXT("@echo off\r\necho stub plain failure 1>&2\r\nexit /b 1\r\n")), *StubPath));
+
+		FFlexVaultFetchResult FetchResult;
+		FSourceControlResultInfo ResultInfo;
+		int32 ExitCode = 0;
+		TOptional<FFlexVaultBrokerError> BrokerError;
+		const bool bOk = RunFlexVaultFetch(StubPath, StubDir, FetchResult, ResultInfo, false, nullptr, 30.0, nullptr, &ExitCode, &BrokerError);
+
+		TestFalse(TEXT("[plain] fetch fails"), bOk);
+		TestEqual(TEXT("[plain] exit code"), ExitCode, 1);
+		TestFalse(TEXT("[plain] no broker error"), BrokerError.IsSet());
+		TestFalse(TEXT("[plain] broker did not respond"), DidFlexVaultBrokerRespond(ExitCode, BrokerError));
+
+		FFlexVaultSourceControlProvider Provider;
+		TestFalse(TEXT("[plain] not handled as broker failure"), Provider.HandleBackgroundBrokerFailure(ExitCode, BrokerError, FName(TEXT("Fetch"))));
 	}
 
 	PlatformFile.DeleteDirectoryRecursively(*StubDir);

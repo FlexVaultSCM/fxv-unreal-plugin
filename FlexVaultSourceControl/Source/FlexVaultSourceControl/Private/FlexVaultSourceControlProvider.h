@@ -30,7 +30,7 @@ class FFlexVaultSourceControlProvider : public ISourceControlProvider
 {
 public:
 	FFlexVaultSourceControlProvider();
-	virtual ~FFlexVaultSourceControlProvider() = default;
+	virtual ~FFlexVaultSourceControlProvider();
 
 	/* ISourceControlProvider implementation */
 	virtual void Init(bool bForceConnection = true) override;
@@ -141,6 +141,10 @@ public:
 	 *  true, so the caller doesn't report it as a network problem. Game thread only. */
 	bool HandleBackgroundBrokerFailure(int32 InExitCode, const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName);
 
+	/** Records a successful background broker call (the periodic fetch): clears the background sign-in or upgrade
+	 *  problem, so a later failure prompts again. Game thread only. */
+	void HandleBackgroundBrokerSuccess();
+
 private:
 	virtual TUniquePtr<ISourceControlProvider> Create(const FStringView& OwnerName, const FSourceControlInitSettings& InInitialSettings) const override;
 
@@ -151,6 +155,11 @@ private:
 	void HandleCommandNotifications(const FFlexVaultSourceControlCommand& InCommand);
 	void NotifyClientUpgradeRequired(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName);
 	void NotifyBrokerSignInRequired(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName, const FString& InBinaryPath, const FString& InWorkspacePath, bool bOpenMessageLog);
+	/** Shows the sign-in prompt for a problem found in the background, once until it is resolved. Deferred until the
+	 *  editor main window exists, and skipped in commandlets, unattended runs and automation tests. */
+	void PromptBackgroundSignIn(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName);
+	void OnMainFrameCreated(TSharedPtr<class SWindow> InRootWindow, bool bIsRunningStartupDialog);
+	void UnregisterMainFrameCreated();
 	bool EnsureUserLoggedInBeforeCheckIn();
 
 private:
@@ -205,11 +214,20 @@ private:
 	 *  so those checks don't repeat it every cycle. Cleared when the user signs in. */
 	bool bBackgroundSignInPrompted = false;
 
+	/** Sign-in or upgrade refusal from a background broker call, shown in the status text until a background call
+	 *  succeeds (or the user signs in). Status runs without contacting the broker, so it can't report these itself. */
+	bool bBackgroundAuthRefused = false;
+	bool bBackgroundUpgradeRequired = false;
+
+	/** Set while a background sign-in prompt waits for the editor main window. */
+	FDelegateHandle MainFrameCreatedHandle;
+
 #if SOURCE_CONTROL_WITH_SLATE
 	/** Active broker auth-required notification, used to prevent duplicate toasts */
 	TWeakPtr<class SNotificationItem> ActiveAuthNotification;
 
-	/** Set once the client-upgrade-required notification has been shown, so it appears only once per connection */
+	/** Set once the client-upgrade-required toast has been shown, so it appears only once per connection. Command
+	 *  failures still write their message log entry. */
 	bool bClientUpgradeNotified = false;
 
 	/** Active remote-unreachable warning notification, used to prevent duplicate toasts */

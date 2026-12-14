@@ -160,6 +160,14 @@ inline bool IsFlexVaultClientUpgradeRequired(int32 ExitCode, const TOptional<FFl
 		(BrokerError.IsSet() && BrokerError->IsClientUpgradeRequired());
 }
 
+/** True when a failed fxv run got an HTTP answer from the broker, which proves the remote is reachable. fxv exits 95
+ *  without any request when no token is stored, so exit 95 alone proves nothing; exit 94 always comes from a response. */
+inline bool DidFlexVaultBrokerRespond(int32 ExitCode, const TOptional<FFlexVaultBrokerError>& BrokerError)
+{
+	return ExitCode == FlexVaultExitCodes::ClientUpgradeRequired ||
+		(BrokerError.IsSet() && (BrokerError->HttpStatus.IsSet() || BrokerError->IsClientUpgradeRequired()));
+}
+
 /** User-facing text for a client-upgrade-required failure, including the CLI's message when available. */
 inline FString BuildFlexVaultClientUpgradeMessage(const TOptional<FFlexVaultBrokerError>& BrokerError)
 {
