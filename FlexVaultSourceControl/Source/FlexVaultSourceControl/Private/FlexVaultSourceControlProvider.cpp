@@ -1061,9 +1061,17 @@ void FFlexVaultSourceControlProvider::HandleCommandNotifications(const FFlexVaul
 
 		const FString ErrorStr = ErrorText.ToString();
 		FText NotificationTitle;
-		if (IsFlexVaultFormatIncompatibilityError(ErrorStr))
+		FText NotificationSubText;
+		if (IsFlexVaultRepositoryUpgradeRequired(InCommand.LastExitCode, ErrorStr))
 		{
-			NotificationTitle = LOCTEXT("FlexVaultFormatErrorNotification", "FlexVault: Workspace format is incompatible with CLI. The repository must be recreated.");
+			// The CLI's message names the `fxv repo upgrade` command to run.
+			NotificationTitle = LOCTEXT("FlexVaultRepoUpgradeNotification", "FlexVault: Repository format needs an upgrade.");
+			NotificationSubText = ErrorText;
+		}
+		else if (IsFlexVaultFormatIncompatibilityError(ErrorStr))
+		{
+			NotificationTitle = LOCTEXT("FlexVaultFormatErrorNotification", "FlexVault: Workspace format is incompatible with this fxv.");
+			NotificationSubText = ErrorText;
 		}
 		else if (ErrorStr.Contains(TEXT("Incompatible FlexVault CLI version")))
 		{
@@ -1075,6 +1083,7 @@ void FFlexVaultSourceControlProvider::HandleCommandNotifications(const FFlexVaul
 		}
 
 		FNotificationInfo Info(NotificationTitle);
+		Info.SubText = NotificationSubText;
 		SetupErrorNotificationDefaults(Info);
 
 		TSharedRef<TSharedPtr<SNotificationItem>> NotificationHandle = MakeShared<TSharedPtr<SNotificationItem>>();

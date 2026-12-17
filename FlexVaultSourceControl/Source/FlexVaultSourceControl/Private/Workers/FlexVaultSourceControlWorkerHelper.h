@@ -75,6 +75,8 @@ namespace FlexVaultExitCodes
 	constexpr int32 AuthRequired = 95;
 	/** The broker refused this fxv as too old (requires installing a newer fxv). */
 	constexpr int32 ClientUpgradeRequired = 94;
+	/** The repository is in an older format that this fxv reads only after `fxv repo upgrade`. */
+	constexpr int32 RepositoryUpgradeRequired = 96;
 }
 
 /**
@@ -539,6 +541,12 @@ bool ParseFlexVaultErrorMessage(
  * Inspects an error string to determine if it indicates a workspace or repository format version incompatibility.
  */
 bool IsFlexVaultFormatIncompatibilityError(const FString& InErrorMessage);
+
+/**
+ * True when fxv refused a repository that `fxv repo upgrade` can bring to the current format (exit code 96),
+ * as opposed to a format that must be recreated.
+ */
+bool IsFlexVaultRepositoryUpgradeRequired(int32 InExitCode, const FString& InErrorMessage);
 
 /**
  * Result data from a successful 'fxv fetch' command.

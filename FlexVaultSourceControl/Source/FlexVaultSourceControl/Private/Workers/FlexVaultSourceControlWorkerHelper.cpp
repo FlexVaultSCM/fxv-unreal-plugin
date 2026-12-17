@@ -2002,6 +2002,12 @@ bool IsFlexVaultFormatIncompatibilityError(const FString& InErrorMessage)
 	       InErrorMessage.Contains(TEXT("cannot be upgraded and must be recreated"), ESearchCase::IgnoreCase);
 }
 
+bool IsFlexVaultRepositoryUpgradeRequired(int32 InExitCode, const FString& InErrorMessage)
+{
+	return InExitCode == FlexVaultExitCodes::RepositoryUpgradeRequired ||
+	       InErrorMessage.Contains(TEXT("fxv repo upgrade"), ESearchCase::IgnoreCase);
+}
+
 TArray<FString> BuildFlexVaultFetchArgs(bool bRepair)
 {
 	TArray<FString> Args;

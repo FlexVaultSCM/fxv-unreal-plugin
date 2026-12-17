@@ -1396,6 +1396,13 @@ bool FFlexVaultFormatIncompatibilityDetectionTest::RunTest(const FString& Parame
 	TestFalse(TEXT("Generic network error is not format incompatibility"), IsFlexVaultFormatIncompatibilityError(GenericError));
 	TestFalse(TEXT("Auth error is not format incompatibility"), IsFlexVaultFormatIncompatibilityError(AuthError));
 
+	// fxv 0.15+ refuses format 3 with exit 96 and names the upgrade command.
+	const FString UpgradableError = TEXT("This draft repository uses format version 3, which this version of fxv reads only after the repository is upgraded to version 4. Run `fxv repo upgrade` in the workspace to upgrade it, or `fxv repo upgrade <URI>` to upgrade the repository at a URI.");
+	TestTrue(TEXT("Exit 96 is upgradable"), IsFlexVaultRepositoryUpgradeRequired(FlexVaultExitCodes::RepositoryUpgradeRequired, FString()));
+	TestTrue(TEXT("Upgrade message is upgradable without exit code"), IsFlexVaultRepositoryUpgradeRequired(1, UpgradableError));
+	TestFalse(TEXT("Recreate-only format error is not upgradable"), IsFlexVaultRepositoryUpgradeRequired(1, FormatError1));
+	TestFalse(TEXT("Generic error is not upgradable"), IsFlexVaultRepositoryUpgradeRequired(1, GenericError));
+
 	return true;
 }
 
