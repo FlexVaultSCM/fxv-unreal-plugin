@@ -364,7 +364,9 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 	{
 		FFlexVaultFetchResult FetchResult;
 		FSourceControlResultInfo ResultInfo;
-		bool bSuccess = RunFlexVaultFetch(BinaryPath, WorkspacePath, FetchResult, ResultInfo, false, nullptr, TimeoutSeconds, CancelToken);
+		int32 ExitCode = 0;
+		TOptional<FFlexVaultBrokerError> BrokerError;
+		bool bSuccess = RunFlexVaultFetch(BinaryPath, WorkspacePath, FetchResult, ResultInfo, false, nullptr, TimeoutSeconds, CancelToken, &ExitCode, &BrokerError);
 
 		if (DoneToken.IsValid())
 		{
@@ -376,7 +378,7 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 			return;
 		}
 
-		AsyncTask(ENamedThreads::GameThread, [bSuccess, FetchResult, ResultInfo]()
+		AsyncTask(ENamedThreads::GameThread, [bSuccess, FetchResult, ResultInfo, ExitCode, BrokerError]()
 		{
 			bFetchInFlight = false;
 			if (bSuccess)
@@ -384,6 +386,7 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 				if (Provider)
 				{
 					Provider->ClearRemoteUnreachableError();
+					Provider->HandleBackgroundBrokerSuccess();
 				}
 				if (FetchResult.BytesDownloaded > 0 || FetchResult.RepairedFiles.Num() > 0)
 				{
@@ -406,7 +409,16 @@ void FFlexVaultAutoSnapshot::CheckPeriodicFetch()
 						DetailError = Err;
 					}
 				}
-				if (Provider && !DetailError.IsEmpty())
+				// Sign-in and upgrade errors get their own notifications instead of the unreachable warning.
+				// Only an actual broker response proves the remote is reachable again.
+				if (Provider && Provider->HandleBackgroundBrokerFailure(ExitCode, BrokerError, FName(TEXT("Fetch"))))
+				{
+					if (DidFlexVaultBrokerRespond(ExitCode, BrokerError))
+					{
+						Provider->ClearRemoteUnreachableError();
+					}
+				}
+				else if (Provider && !DetailError.IsEmpty())
 				{
 					Provider->SetRemoteUnreachableError(DetailError);
 				}

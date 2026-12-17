@@ -38,6 +38,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "SFlexVaultLoginDialog.h"
 #include "SFlexVaultSettingsWidget.h"
+#include "Interfaces/IMainFrameModule.h"
 #endif
 
 
@@ -115,6 +116,11 @@ ISourceControlProvider::FInitResult FFlexVaultSourceControlProvider::Init(EInitF
 	return Result;
 }
 
+FFlexVaultSourceControlProvider::~FFlexVaultSourceControlProvider()
+{
+	UnregisterMainFrameCreated();
+}
+
 void FFlexVaultSourceControlProvider::Close()
 {
 	FWriteScopeLock WriteLock(StateCacheLock);
@@ -125,6 +131,10 @@ void FFlexVaultSourceControlProvider::Close()
 	CurrentUser.Empty();
 	RemoteInfo = FFlexVaultRemoteInfo();
 	AuthInfo = FFlexVaultAuthInfo();
+	bBackgroundSignInPrompted = false;
+	bBackgroundAuthRefused = false;
+	bBackgroundUpgradeRequired = false;
+	UnregisterMainFrameCreated();
 	LastConnectionError = FText::GetEmpty();
 	LastRemoteError = FText::GetEmpty();
 	PendingStatusUpdates.Empty();
@@ -211,6 +221,8 @@ void FFlexVaultSourceControlProvider::ApplyBrokerLoginSuccess(const FString& InU
 		SetCurrentUser(InUsername);
 	}
 	AuthInfo.State = TEXT("authenticated");
+	bBackgroundSignInPrompted = false;
+	bBackgroundAuthRefused = false;
 	if (!InEmail.IsEmpty())
 	{
 		AuthInfo.Identity = InEmail;
@@ -310,6 +322,16 @@ FText FFlexVaultSourceControlProvider::GetStatusText() const
 			AuthDisplay = FString::Printf(TEXT("%s (%s)"), *AuthDisplay, *AuthInfo.Identity);
 		}
 		Lines.Add(FText::Format(LOCTEXT("StatusTextBrokerAuthLine", "Broker Auth: {0}"), FText::FromString(AuthDisplay)));
+
+		// Status doesn't contact the broker, so a refusal seen by the periodic fetch is shown separately.
+		if (bBackgroundUpgradeRequired)
+		{
+			Lines.Add(LOCTEXT("StatusTextBrokerUpgradeRequired", "Broker: fxv upgrade required (the broker refused this fxv)"));
+		}
+		else if (bBackgroundAuthRefused)
+		{
+			Lines.Add(LOCTEXT("StatusTextBrokerSignInRequired", "Broker: sign-in required (the broker refused the last fetch)"));
+		}
 	}
 
 	if (!LastRemoteError.IsEmpty())
@@ -486,8 +508,10 @@ void FFlexVaultSourceControlProvider::Tick()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FFlexVaultSourceControlProvider::Tick);
 
-	// Defer execution of SCM command to the next game thread tick to accumulate and batch requests
-	if (bStatusUpdateDelayed && PendingStatusUpdates.Num() > 0)
+	// Defer execution of SCM command to the next game thread tick to accumulate and batch requests.
+	// While disconnected the batch is kept, since status would fail the same way Connect did; it runs
+	// after the next successful Connect.
+	if (bStatusUpdateDelayed && PendingStatusUpdates.Num() > 0 && bServerAvailable)
 	{
 		bStatusUpdateDelayed = false;
 		TArray<FString> FilesToUpdate = PendingStatusUpdates.Array();
@@ -718,6 +742,272 @@ namespace
 }
 #endif
 
+namespace
+{
+	void GetFlexVaultCommandPaths(FString& OutBinaryPath, FString& OutWorkspacePath)
+	{
+		OutBinaryPath = TEXT("fxv");
+		OutWorkspacePath = FindFlexVaultWorkspaceRoot();
+		if (UObjectInitialized())
+		{
+			if (const UFlexVaultSourceControlDeveloperSettings* Settings = GetDefault<UFlexVaultSourceControlDeveloperSettings>())
+			{
+				OutBinaryPath = Settings->GetEffectiveBinaryPath();
+			}
+		}
+	}
+}
+
+void FFlexVaultSourceControlProvider::SetAuthInfo(const FFlexVaultAuthInfo& InAuthInfo)
+{
+	const bool bNeededLogin = AuthInfo.NeedsLogin();
+	AuthInfo = InAuthInfo;
+
+	// Signing in outside the editor (e.g. `fxv login` in a terminal) shows up here as a status
+	// refresh. Allow the next expiry to prompt again.
+	if (bNeededLogin && !AuthInfo.NeedsLogin())
+	{
+		bBackgroundSignInPrompted = false;
+	}
+
+	// Connect and status succeed with an expired or missing broker session, so nothing else would
+	// prompt until a check-in or sync failed. Prompt once as soon as the bad session is reported.
+	if (AuthInfo.NeedsLogin() && IsBrokerWorkspace())
+	{
+		PromptBackgroundSignIn(TOptional<FFlexVaultBrokerError>(), NAME_None);
+	}
+}
+
+void FFlexVaultSourceControlProvider::PromptBackgroundSignIn(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName)
+{
+	if (bBackgroundSignInPrompted || IsRunningCommandlet() || FApp::IsUnattended() || GIsAutomationTesting)
+	{
+		return;
+	}
+
+#if SOURCE_CONTROL_WITH_SLATE
+	if (!FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	// Editor startup connects before the main window exists, where a toast is easy to miss. Wait for it.
+	IMainFrameModule& MainFrame = FModuleManager::LoadModuleChecked<IMainFrameModule>(TEXT("MainFrame"));
+	if (!MainFrame.IsWindowInitialized())
+	{
+		if (!MainFrameCreatedHandle.IsValid())
+		{
+			MainFrameCreatedHandle = MainFrame.OnMainFrameCreationFinished().AddRaw(this, &FFlexVaultSourceControlProvider::OnMainFrameCreated);
+		}
+		return;
+	}
+
+	bBackgroundSignInPrompted = true;
+	FString BinaryPath;
+	FString WorkspacePath;
+	GetFlexVaultCommandPaths(BinaryPath, WorkspacePath);
+	NotifyBrokerSignInRequired(InBrokerError, InOperationName, BinaryPath, WorkspacePath, /*bOpenMessageLog=*/false);
+#endif
+}
+
+void FFlexVaultSourceControlProvider::OnMainFrameCreated(TSharedPtr<SWindow> InRootWindow, bool bIsRunningStartupDialog)
+{
+	UnregisterMainFrameCreated();
+	if (bIsEnabled && AuthInfo.NeedsLogin() && IsBrokerWorkspace())
+	{
+		PromptBackgroundSignIn(TOptional<FFlexVaultBrokerError>(), NAME_None);
+	}
+}
+
+void FFlexVaultSourceControlProvider::UnregisterMainFrameCreated()
+{
+#if SOURCE_CONTROL_WITH_SLATE
+	if (MainFrameCreatedHandle.IsValid())
+	{
+		if (IMainFrameModule* MainFrame = FModuleManager::GetModulePtr<IMainFrameModule>(TEXT("MainFrame")))
+		{
+			MainFrame->OnMainFrameCreationFinished().Remove(MainFrameCreatedHandle);
+		}
+		MainFrameCreatedHandle.Reset();
+	}
+#endif
+}
+
+bool FFlexVaultSourceControlProvider::HandleBackgroundBrokerFailure(int32 InExitCode, const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName)
+{
+	if (IsFlexVaultClientUpgradeRequired(InExitCode, InBrokerError))
+	{
+		bBackgroundUpgradeRequired = true;
+#if SOURCE_CONTROL_WITH_SLATE
+		if (!bClientUpgradeNotified && !IsRunningCommandlet() && !FApp::IsUnattended() && !GIsAutomationTesting)
+		{
+			NotifyClientUpgradeRequired(InBrokerError, InOperationName);
+		}
+#endif
+		return true;
+	}
+
+	if (InExitCode == FlexVaultExitCodes::AuthRequired || (InBrokerError.IsSet() && InBrokerError->IsAuthRequired()))
+	{
+		bBackgroundAuthRefused = true;
+		PromptBackgroundSignIn(InBrokerError, InOperationName);
+		return true;
+	}
+
+	return false;
+}
+
+void FFlexVaultSourceControlProvider::HandleBackgroundBrokerSuccess()
+{
+	bBackgroundAuthRefused = false;
+	bBackgroundUpgradeRequired = false;
+	bBackgroundSignInPrompted = false;
+}
+
+void FFlexVaultSourceControlProvider::NotifyClientUpgradeRequired(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName)
+{
+#if SOURCE_CONTROL_WITH_SLATE
+	const FString UpgradeMessage = BuildFlexVaultClientUpgradeMessage(InBrokerError);
+	FMessageLog SourceControlLog("SourceControl");
+	SourceControlLog.Error(FText::Format(LOCTEXT("FlexVaultClientUpgradeLogEntry", "FlexVault SCM {0} failed: {1}"), FText::FromName(InOperationName), FText::FromString(UpgradeMessage)));
+
+	// The toast is shown once per connection. Later failures only add their log entry.
+	if (bClientUpgradeNotified)
+	{
+		return;
+	}
+	bClientUpgradeNotified = true;
+
+	if (!IsRunningCommandlet())
+	{
+		FNotificationInfo Info(LOCTEXT("FlexVaultClientUpgradeRequiredTitle", "FlexVault: fxv upgrade required."));
+		Info.SubText = FText::FromString(UpgradeMessage);
+		SetupErrorNotificationDefaults(Info);
+		TSharedRef<TSharedPtr<SNotificationItem>> NotificationHandle = MakeShared<TSharedPtr<SNotificationItem>>();
+		AddStandardErrorNotificationButtons(Info, NotificationHandle);
+		*NotificationHandle = FSlateNotificationManager::Get().AddNotification(Info);
+		if (NotificationHandle->IsValid())
+		{
+			(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Fail);
+		}
+	}
+#endif
+}
+
+void FFlexVaultSourceControlProvider::NotifyBrokerSignInRequired(const TOptional<FFlexVaultBrokerError>& InBrokerError, const FName& InOperationName, const FString& InBinaryPath, const FString& InWorkspacePath, bool bOpenMessageLog)
+{
+#if SOURCE_CONTROL_WITH_SLATE
+	const FString BrokerUrl = (InBrokerError.IsSet() && !InBrokerError->BrokerUrl.IsEmpty())
+		? InBrokerError->BrokerUrl
+		: RemoteInfo.BrokerUrl;
+
+	FString SubTextStr;
+	if (InBrokerError.IsSet() && !InBrokerError->Message.IsEmpty())
+	{
+		SubTextStr = InBrokerError->Message;
+	}
+	else
+	{
+		SubTextStr = TEXT("Your FlexVault broker session is missing or expired. Sign in to continue.");
+	}
+
+	FMessageLog SourceControlLog("SourceControl");
+	if (InOperationName.IsNone())
+	{
+		SourceControlLog.Warning(FText::Format(LOCTEXT("FlexVaultBrokerAuthStatusLogEntry", "FlexVault SCM: {0}"), FText::FromString(SubTextStr)));
+	}
+	else
+	{
+		SourceControlLog.Error(FText::Format(LOCTEXT("FlexVaultBrokerAuthLogEntry", "FlexVault SCM {0} failed: {1}"), FText::FromName(InOperationName), FText::FromString(SubTextStr)));
+	}
+
+	if (IsRunningCommandlet())
+	{
+		return;
+	}
+
+	// One sign-in toast at a time. Each failure still gets its log entry above.
+	if (ActiveAuthNotification.IsValid())
+	{
+		if (bOpenMessageLog)
+		{
+			SourceControlLog.Open(EMessageSeverity::Error, true);
+		}
+		return;
+	}
+
+	FNotificationInfo Info(LOCTEXT("FlexVaultBrokerAuthRequiredTitle", "FlexVault: Broker sign-in required."));
+	Info.SubText = FText::FromString(SubTextStr);
+	SetupErrorNotificationDefaults(Info);
+
+	TSharedRef<TSharedPtr<SNotificationItem>> NotificationHandle = MakeShared<TSharedPtr<SNotificationItem>>();
+	const FString BinaryPath = InBinaryPath;
+	const FString WorkspacePath = InWorkspacePath;
+
+	Info.ButtonDetails.Add(FNotificationButtonInfo(
+		LOCTEXT("FlexVaultBrokerSignInButton", "Sign In..."),
+		FText(),
+		FSimpleDelegate::CreateLambda([NotificationHandle, BinaryPath, WorkspacePath, BrokerUrl]()
+		{
+			FString LoggedInUser;
+			FString LoggedInEmail;
+			if (SFlexVaultLoginDialog::ShowModal(BinaryPath, WorkspacePath, LoggedInUser, /*bInIsBrokerWorkspace=*/true, BrokerUrl, &LoggedInEmail))
+			{
+				if (ISourceControlModule::Get().IsEnabled())
+				{
+					ISourceControlProvider& ActiveProvider = ISourceControlModule::Get().GetProvider();
+					if (ActiveProvider.GetName() == TEXT("FlexVault"))
+					{
+						FFlexVaultSourceControlProvider& FxvProvider = static_cast<FFlexVaultSourceControlProvider&>(ActiveProvider);
+						FxvProvider.ApplyBrokerLoginSuccess(LoggedInUser, LoggedInEmail);
+					}
+				}
+
+				if (NotificationHandle->IsValid())
+				{
+					(*NotificationHandle)->SetText(LOCTEXT("FlexVaultBrokerSignedInNotification", "Signed in to FlexVault Broker."));
+					(*NotificationHandle)->SetSubText(LOCTEXT("FlexVaultBrokerSignedInSub", "You can now retry your operation."));
+					(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Success);
+					(*NotificationHandle)->SetExpireDuration(3.0f);
+					(*NotificationHandle)->ExpireAndFadeout();
+				}
+			}
+		}),
+		SNotificationItem::CS_Fail));
+
+	Info.ButtonDetails.Add(FNotificationButtonInfo(
+		LOCTEXT("FlexVaultCopyBrokerLoginCommand", "Copy 'fxv login'"),
+		FText(),
+		FSimpleDelegate::CreateLambda([NotificationHandle]()
+		{
+			FPlatformApplicationMisc::ClipboardCopy(TEXT("fxv login"));
+			if (NotificationHandle->IsValid())
+			{
+				(*NotificationHandle)->SetText(LOCTEXT("FlexVaultCopiedBrokerLogin", "Copied 'fxv login' to clipboard."));
+				(*NotificationHandle)->SetSubText(LOCTEXT("FlexVaultCopiedBrokerLoginSub", "Run it in a terminal to sign in via your browser."));
+				(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Success);
+				(*NotificationHandle)->SetExpireDuration(3.0f);
+				(*NotificationHandle)->ExpireAndFadeout();
+			}
+		}),
+		SNotificationItem::CS_Fail));
+
+	AddStandardErrorNotificationButtons(Info, NotificationHandle);
+
+	*NotificationHandle = FSlateNotificationManager::Get().AddNotification(Info);
+	ActiveAuthNotification = *NotificationHandle;
+	if (NotificationHandle->IsValid())
+	{
+		(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Fail);
+	}
+
+	if (bOpenMessageLog)
+	{
+		SourceControlLog.Open(EMessageSeverity::Error, true);
+	}
+#endif
+}
+
 void FFlexVaultSourceControlProvider::HandleCommandNotifications(const FFlexVaultSourceControlCommand& InCommand)
 {
 #if SOURCE_CONTROL_WITH_SLATE
@@ -744,26 +1034,7 @@ void FFlexVaultSourceControlProvider::HandleCommandNotifications(const FFlexVaul
 	if (!InCommand.bCommandSuccessful && !InCommand.IsCanceled() &&
 		IsFlexVaultClientUpgradeRequired(InCommand.LastExitCode, InCommand.BrokerError))
 	{
-		if (bClientUpgradeNotified)
-		{
-			return;
-		}
-		bClientUpgradeNotified = true;
-
-		const FString UpgradeMessage = BuildFlexVaultClientUpgradeMessage(InCommand.BrokerError);
-		FNotificationInfo Info(LOCTEXT("FlexVaultClientUpgradeRequiredTitle", "FlexVault: fxv upgrade required."));
-		Info.SubText = FText::FromString(UpgradeMessage);
-		SetupErrorNotificationDefaults(Info);
-		TSharedRef<TSharedPtr<SNotificationItem>> NotificationHandle = MakeShared<TSharedPtr<SNotificationItem>>();
-		AddStandardErrorNotificationButtons(Info, NotificationHandle);
-		*NotificationHandle = FSlateNotificationManager::Get().AddNotification(Info);
-		if (NotificationHandle->IsValid())
-		{
-			(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Fail);
-		}
-
-		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Error(FText::Format(LOCTEXT("FlexVaultClientUpgradeLogEntry", "FlexVault SCM {0} failed: {1}"), FText::FromName(InCommand.Operation->GetName()), FText::FromString(UpgradeMessage)));
+		NotifyClientUpgradeRequired(InCommand.BrokerError, InCommand.Operation->GetName());
 		return;
 	}
 
@@ -774,95 +1045,7 @@ void FFlexVaultSourceControlProvider::HandleCommandNotifications(const FFlexVaul
 
 	if (bIsBrokerAuthRequired)
 	{
-		// Deduplicate: if a broker sign-in notification is already visible, don't stack another one.
-		if (ActiveAuthNotification.IsValid())
-		{
-			return;
-		}
-
-		const FString BrokerUrl = (InCommand.BrokerError.IsSet() && !InCommand.BrokerError->BrokerUrl.IsEmpty())
-			? InCommand.BrokerError->BrokerUrl
-			: RemoteInfo.BrokerUrl;
-
-		const FText NotificationTitle = LOCTEXT("FlexVaultBrokerAuthRequiredTitle", "FlexVault: Broker sign-in required.");
-		FString SubTextStr;
-		if (InCommand.BrokerError.IsSet() && !InCommand.BrokerError->Message.IsEmpty())
-		{
-			SubTextStr = InCommand.BrokerError->Message;
-		}
-		else
-		{
-			SubTextStr = TEXT("Your FlexVault broker session is missing or expired. Sign in to continue.");
-		}
-
-		FNotificationInfo Info(NotificationTitle);
-		Info.SubText = FText::FromString(SubTextStr);
-		SetupErrorNotificationDefaults(Info);
-
-		TSharedRef<TSharedPtr<SNotificationItem>> NotificationHandle = MakeShared<TSharedPtr<SNotificationItem>>();
-		const FString BinaryPath = InCommand.BinaryPath;
-		const FString WorkspacePath = InCommand.WorkspacePath;
-
-		Info.ButtonDetails.Add(FNotificationButtonInfo(
-			LOCTEXT("FlexVaultBrokerSignInButton", "Sign In..."),
-			FText(),
-			FSimpleDelegate::CreateLambda([NotificationHandle, BinaryPath, WorkspacePath, BrokerUrl]()
-			{
-				FString LoggedInUser;
-				FString LoggedInEmail;
-				if (SFlexVaultLoginDialog::ShowModal(BinaryPath, WorkspacePath, LoggedInUser, /*bInIsBrokerWorkspace=*/true, BrokerUrl, &LoggedInEmail))
-				{
-					if (ISourceControlModule::Get().IsEnabled())
-					{
-						ISourceControlProvider& ActiveProvider = ISourceControlModule::Get().GetProvider();
-						if (ActiveProvider.GetName() == TEXT("FlexVault"))
-						{
-							FFlexVaultSourceControlProvider& FxvProvider = static_cast<FFlexVaultSourceControlProvider&>(ActiveProvider);
-							FxvProvider.ApplyBrokerLoginSuccess(LoggedInUser, LoggedInEmail);
-						}
-					}
-
-					if (NotificationHandle->IsValid())
-					{
-						(*NotificationHandle)->SetText(LOCTEXT("FlexVaultBrokerSignedInNotification", "Signed in to FlexVault Broker."));
-						(*NotificationHandle)->SetSubText(LOCTEXT("FlexVaultBrokerSignedInSub", "You can now retry your operation."));
-						(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Success);
-						(*NotificationHandle)->SetExpireDuration(3.0f);
-						(*NotificationHandle)->ExpireAndFadeout();
-					}
-				}
-			}),
-			SNotificationItem::CS_Fail));
-
-		Info.ButtonDetails.Add(FNotificationButtonInfo(
-			LOCTEXT("FlexVaultCopyBrokerLoginCommand", "Copy 'fxv login'"),
-			FText(),
-			FSimpleDelegate::CreateLambda([NotificationHandle]()
-			{
-				FPlatformApplicationMisc::ClipboardCopy(TEXT("fxv login"));
-				if (NotificationHandle->IsValid())
-				{
-					(*NotificationHandle)->SetText(LOCTEXT("FlexVaultCopiedBrokerLogin", "Copied 'fxv login' to clipboard."));
-					(*NotificationHandle)->SetSubText(LOCTEXT("FlexVaultCopiedBrokerLoginSub", "Run it in a terminal to sign in via your browser."));
-					(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Success);
-					(*NotificationHandle)->SetExpireDuration(3.0f);
-					(*NotificationHandle)->ExpireAndFadeout();
-				}
-			}),
-			SNotificationItem::CS_Fail));
-
-		AddStandardErrorNotificationButtons(Info, NotificationHandle);
-
-		*NotificationHandle = FSlateNotificationManager::Get().AddNotification(Info);
-		ActiveAuthNotification = *NotificationHandle;
-		if (NotificationHandle->IsValid())
-		{
-			(*NotificationHandle)->SetCompletionState(SNotificationItem::CS_Fail);
-		}
-
-		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Error(FText::Format(LOCTEXT("FlexVaultBrokerAuthLogEntry", "FlexVault SCM {0} failed: {1}"), FText::FromName(InCommand.Operation->GetName()), FText::FromString(SubTextStr)));
-		SourceControlLog.Open(EMessageSeverity::Error, true);
+		NotifyBrokerSignInRequired(InCommand.BrokerError, InCommand.Operation->GetName(), InCommand.BinaryPath, InCommand.WorkspacePath, /*bOpenMessageLog=*/true);
 		return;
 	}
 

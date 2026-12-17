@@ -2070,7 +2070,9 @@ bool RunFlexVaultFetch(
 	bool bRepair,
 	const FFlexVaultSourceControlCommand* InCancelCommand,
 	double InTimeoutSeconds,
-	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> InCancelToken
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> InCancelToken,
+	int32* OutReturnCode,
+	TOptional<FFlexVaultBrokerError>* OutBrokerError
 )
 {
 	TArray<FString> Args = BuildFlexVaultFetchArgs(bRepair);
@@ -2084,11 +2086,20 @@ bool RunFlexVaultFetch(
 		false,
 		InCancelCommand,
 		InTimeoutSeconds,
-		InCancelToken
+		InCancelToken,
+		OutReturnCode
 	);
 
 	if (!bSuccess)
 	{
+		if (OutBrokerError)
+		{
+			FFlexVaultBrokerError BrokerError;
+			if (ParseFlexVaultBrokerError(OutputLines, BrokerError))
+			{
+				*OutBrokerError = BrokerError;
+			}
+		}
 		return false;
 	}
 
